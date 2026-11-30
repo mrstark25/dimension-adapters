@@ -1,3 +1,4 @@
+import { util } from "@defillama/sdk";
 import { FetchOptions, SimpleAdapter } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
 import { addOneToken } from "../../helpers/prices";
@@ -40,6 +41,7 @@ const addKyberVolume = async (options: FetchOptions, dailyVolume: any, router: s
     options.getBlock(options.fromTimestamp - ROUND_TRIP_WINDOW, options.chain, {}),
     options.getBlock(Math.min(options.toTimestamp + ROUND_TRIP_WINDOW, Math.floor(Date.now() / 1000) - 60), options.chain, {}),
   ]);
+  if (!fromBlock || !toBlock) throw new Error(`byzanlink-stocks: failed to get padded block range on ${options.chain}`);
   const swaps = await options.getLogs({
     target: router,
     eventAbi:
@@ -82,7 +84,7 @@ const addKyberVolume = async (options: FetchOptions, dailyVolume: any, router: s
     }
   }
 
-  const washes = findCrossTxRoundTrips(kept, windowFrom - fromBlock);
+  const washes = await findCrossTxRoundTrips(kept, options.chain);
   const inWindow = (log: any) => log.blockNumber >= windowFrom && log.blockNumber <= windowTo;
   for (const { args: swap } of kept.filter((log) => inWindow(log) && !washes.has(log))) {
     addOneToken({
@@ -99,29 +101,40 @@ const addKyberVolume = async (options: FetchOptions, dailyVolume: any, router: s
 const key = (t: string) => t.toLowerCase();
 
 // Round trips split across transactions: a wallet buys a token, then sells the same amount back in a later tx.
-// Pairs a swap with a later opposite swap by the same receiver, within maxBlockGap, when the amount sold matches the amount bought
-// and the round trip returns about what was spent (near-zero profit).
-export const findCrossTxRoundTrips = (swaps: any[], maxBlockGap: number) => {
-  const ordered = [...swaps].sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
-  const matched = new Set<any>();
-  ordered.forEach((buy, i) => {
-    if (matched.has(buy)) return;
-    const bought = BigInt(buy.args.returnAmount);
-    const spent = BigInt(buy.args.spentAmount);
-    const sell = ordered.slice(i + 1).find((other) =>
-      !matched.has(other) &&
-      other.blockNumber - buy.blockNumber <= maxBlockGap &&
-      key(other.args.dstReceiver) === key(buy.args.dstReceiver) &&
-      key(other.args.srcToken) === key(buy.args.dstToken) &&
-      key(other.args.dstToken) === key(buy.args.srcToken) &&
-      isSameAmount(BigInt(other.args.spentAmount), bought) &&
-      isSameAmount(BigInt(other.args.returnAmount), spent));
-    if (!sell) return;
-    matched.add(buy);
-    matched.add(sell);
-  });
-  return matched;
+// A swap is a wash if any opposite swap by the same receiver, within ROUND_TRIP_WINDOW either way, sells back the amount bought
+// and returns about what was spent (near-zero profit). Every match counts (no greedy pairing), so a swap's result depends only on
+// swaps within 1h of it, which every fetch window covers: hourly and daily runs agree.
+export const findCrossTxRoundTrips = async (swaps: any[], chain: string) => {
+  const byReceiver = new Map<string, any[]>();
+  for (const swap of swaps) {
+    const receiver = key(swap.args.dstReceiver);
+    byReceiver.set(receiver, [...(byReceiver.get(receiver) ?? []), swap]);
+  }
+  const pairs: any[][] = [];
+  for (const group of byReceiver.values())
+    group.forEach((a, i) => group.slice(i + 1).forEach((b) => { if (isReverse(a, b)) pairs.push([a, b]); }));
+
+  // block timestamps: from the logs when the RPC returns them, else fetched only for blocks holding a candidate pair
+  const times = new Map<number, number>();
+  for (const log of pairs.flat()) if (log.blockTimestamp !== undefined) times.set(log.blockNumber, Number(log.blockTimestamp));
+  const blocks = [...new Set(pairs.flat().map((log) => log.blockNumber))].filter((block) => !times.has(block));
+  for (let i = 0; i < blocks.length; i += 20)
+    await Promise.all(blocks.slice(i, i + 20).map(async (block) => times.set(block, await util.getTimestamp(block, chain))));
+
+  const washes = new Set<any>();
+  for (const [a, b] of pairs) {
+    if (Math.abs(times.get(a.blockNumber)! - times.get(b.blockNumber)!) > ROUND_TRIP_WINDOW) continue;
+    washes.add(a);
+    washes.add(b);
+  }
+  return washes;
 };
+
+const isReverse = (a: any, b: any) =>
+  key(a.args.srcToken) === key(b.args.dstToken) &&
+  key(a.args.dstToken) === key(b.args.srcToken) &&
+  isSameAmount(BigInt(b.args.spentAmount), BigInt(a.args.returnAmount)) &&
+  isSameAmount(BigInt(b.args.returnAmount), BigInt(a.args.spentAmount));
 
 const ROUND_TRIP_TOLERANCE_BPS = 100n;
 const isSameAmount = (a: bigint, b: bigint) => {
