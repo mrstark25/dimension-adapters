@@ -275,15 +275,21 @@ const BLACKLISTED_TXS: Record<string, Set<string>> = {
   ]),
 };
 
-// logFilter excluding blacklisted txs and synths coming back from the treasury's own Aero LP
-// positions (principal or LP fees, the latter counted under the pool label). Handles both the
-// indexer (`transaction_hash`) and the getLogs fallback (`transactionHash`) field names.
+// Treasury-owned wallets on any chain (same addresses are reused across chains). Synths they send
+// to the treasury are internal moves, not interest (e.g. 49,750 msUSD from 0xb398... on 2026-12-05).
+const OWN_WALLETS = new Set(Object.values(LP_WALLETS).flat().map((a) => a.toLowerCase()));
+
+// logFilter excluding blacklisted txs, synths coming back from the treasury's own Aero LP
+// positions (principal or LP fees, the latter counted under the pool label) and internal transfers
+// from treasury-owned wallets. Handles both the indexer (`transaction_hash`) and the getLogs
+// fallback (`transactionHash`) field names.
 function synthInflowFilter(chain: string): (log: any) => boolean {
   const blacklist = BLACKLISTED_TXS[chain] ?? new Set();
   const lpSenders = new Set((AERO_POOLS[chain] ?? []).flatMap((p) => p.poolFees ? [p.pool, p.poolFees] : [p.pool]).map((a) => a.toLowerCase()));
   return (log: any) =>
     !blacklist.has(String(log.transaction_hash ?? log.transactionHash ?? "").toLowerCase()) &&
-    !lpSenders.has(String(log.from).toLowerCase());
+    !lpSenders.has(String(log.from).toLowerCase()) &&
+    !OWN_WALLETS.has(String(log.from).toLowerCase());
 }
 
 async function addAeroLpFees(options: FetchOptions, dailyFees: ReturnType<FetchOptions["createBalances"]>) {
